@@ -787,6 +787,10 @@ pub(crate) fn start_rp1_image_with_debug_sram(
             transport.log_probe("after-rp1-proc0-start");
             transport.log_phase_readback("after-rp1-proc0-start");
         }
+        #[cfg(feature = "rp1-sram-pcie-probe")]
+        if let Some((sram_base, _)) = debug_sram {
+            sram_pcie_probe_log(sram_base, "after-rp1-proc0-start");
+        }
         for (attempt, delay_ms) in [10u64, 100, 500, 1_000].into_iter().enumerate() {
             crate::timer::delay_millis(delay_ms);
             let phase = match delay_ms {
@@ -801,6 +805,10 @@ pub(crate) fn start_rp1_image_with_debug_sram(
                     rp1_bootstrap::rp1_debug_stub::Rp1PcieTransport::new(sram_base, sram_size);
                 transport.log_probe(phase);
                 transport.log_phase_readback(phase);
+            }
+            #[cfg(feature = "rp1-sram-pcie-probe")]
+            if let Some((sram_base, _)) = debug_sram {
+                sram_pcie_probe_log(sram_base, phase);
             }
             match arch_hal::soc::bcm2712::init_rp1_with_options(
                 dtb,
@@ -837,6 +845,11 @@ pub(crate) fn start_rp1_image_with_debug_sram(
                                     );
                                 transport.log_probe("post-rp1-reload-reinit");
                                 transport.log_phase_readback("post-rp1-reload-reinit");
+                                #[cfg(feature = "rp1-sram-pcie-probe")]
+                                {
+                                    sram_pcie_probe_log(base, "post-rp1-reload-reinit");
+                                    sram_pcie_probe_final(base);
+                                }
                                 #[cfg(not(any(feature = "rp1-scmi-cold-observer", feature = "rp1-scmi-linux-preloaded")))]
                                 log_rp1_clock_host_alias_snapshot(&rp1, "post-rp1-reload-reinit");
                                 log_rp1_reset_host_alias_snapshot(&rp1, "post-rp1-reload-reinit");
@@ -980,6 +993,55 @@ pub(crate) fn start_rp1_image_with_debug_sram(
     }
     #[cfg(not(feature = "rp1-gdb-debug-stub"))]
     Ok(())
+}
+
+#[cfg(feature = "rp1-sram-pcie-probe")]
+const SRAM_PROBE_RESULT: usize = 0xf400;
+#[cfg(feature = "rp1-sram-pcie-probe")]
+const SRAM_PROBE_TEST: usize = 0xf5c0;
+
+/// Read-only BAR2 view of the probe header and TEST word at one loader phase.
+#[cfg(feature = "rp1-sram-pcie-probe")]
+fn sram_pcie_probe_log(bar2: usize, phase: &str) {
+    let r = |off: usize| unsafe { core::ptr::read_volatile((bar2 + off) as *const u32) };
+    let (magic, len, test) = (r(SRAM_PROBE_RESULT), r(SRAM_PROBE_RESULT + 4), r(SRAM_PROBE_TEST));
+    logln!(
+        "[SRAMPROBE:{}] bar2=0x{:x} magic=0x{:08x} code_len=0x{:08x} test=0x{:08x}",
+        phase, bar2, magic, len, test
+    );
+}
+
+/// Wait (bounded, read-only) for the firmware to publish its record, dump it, halt.
+#[cfg(feature = "rp1-sram-pcie-probe")]
+fn sram_pcie_probe_final(bar2: usize) -> ! {
+    let r = |off: usize| unsafe { core::ptr::read_volatile((bar2 + off) as *const u32) };
+    let magic = u32::from_le_bytes(*b"SPP1");
+    let mut seen = false;
+    for attempt in 1..=40u32 {
+        let test = r(SRAM_PROBE_TEST);
+        let head = r(SRAM_PROBE_RESULT);
+        logln!("[SRAMPROBE:wait] attempt={} magic=0x{:08x} test=0x{:08x}", attempt, head, test);
+        if head == magic {
+            seen = true;
+            break;
+        }
+        crate::timer::delay_millis(100);
+    }
+    logln!("[SRAMPROBE] record_ready={}", seen as u32);
+    for row in 0..16usize {
+        let off = SRAM_PROBE_RESULT + row * 16;
+        logln!(
+            "[SRAMPROBE:dump] +0x{:03x} {:08x} {:08x} {:08x} {:08x}",
+            row * 16,
+            r(off),
+            r(off + 4),
+            r(off + 8),
+            r(off + 12)
+        );
+    }
+    logln!("[SRAMPROBE:dump] test=0x{:08x}", r(SRAM_PROBE_TEST));
+    logln!("[SRAMPROBE] done; halting (diagnostic loader, no Linux handoff)");
+    halt()
 }
 
 #[cfg(feature = "rp1-stock-spi0-wrapper-readonly")]

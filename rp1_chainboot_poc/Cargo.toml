@@ -13,6 +13,8 @@ continue-on-rp1-bootstrap-failure = []
 tftp-boot = []
 tftp-initramfs = ["tftp-boot"]
 rp1-gdb-debug-stub = ["log-uart"]
+# Diagnostic: log BAR2 view of the RP1 shared-SRAM PCIe-init probe (fw sram-pcie-probe), then halt.
+rp1-sram-pcie-probe = ["rp1-gdb-debug-stub"]
 rp1-spi-peer-final-record = ["rp1-gdb-debug-stub", "tftp-boot"]
 rp1-spi-rearm-final-record = ["rp1-gdb-debug-stub", "tftp-boot"]
 rp1-spi-fifo-final-record = ["rp1-gdb-debug-stub", "tftp-boot"]
