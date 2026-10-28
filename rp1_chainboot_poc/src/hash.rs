@@ -72,3 +72,20 @@ fn decimal_usize(mut value: usize, out: &mut [u8; 20]) -> &str {
     // SAFETY: decimal conversion writes only ASCII digits.
     unsafe { core::str::from_utf8_unchecked(&out[pos..]) }
 }
+
+/// Compare a digest with a 64-character lowercase hex string (build-time pin).
+#[allow(dead_code)]
+pub fn digest_matches_hex(digest: &[u8; 32], hex: &str) -> bool {
+    let hex = hex.as_bytes();
+    if hex.len() != 64 {
+        return false;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    digest.iter().enumerate().all(|(i, b)| {
+        matches!((nibble(hex[2 * i]), nibble(hex[2 * i + 1])), (Some(h), Some(l)) if (h << 4 | l) == *b)
+    })
+}

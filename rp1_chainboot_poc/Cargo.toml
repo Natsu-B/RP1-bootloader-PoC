@@ -54,6 +54,9 @@ rp1-linux-observe-failure = ["rp1-gdb-debug-stub"]
 rp1-gpio22-start-proof = []
 rp1-stock-spi0-wrapper-readonly = ["tftp-boot", "log-uart"]
 rp1-allow-local-dsram-vector-stack = []
+# Dev: preloaded SCMI Linux flow for rp1-hal firmware. ELF and DTB are pinned by
+# build-time env RP1_HAL_DEV_ELF_SHA256 / RP1_HAL_DEV_DTB_SHA256; no RT01/AG01 runtime admission.
+rp1-hal-dev = ["rp1-scmi-linux-preloaded"]
 log-uart = []
 log-semihosting = []
 

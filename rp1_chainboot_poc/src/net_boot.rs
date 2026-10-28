@@ -122,7 +122,11 @@ pub fn boot_from_tftp_with_dhcp(dtb: &dtb::DtbParser) -> Result<(), BootError> {
             let digest = crate::hash::sha256_bytes(&linux_dtb_bytes);
             crate::hash::log_sha256_len("linux.input.dtb", &digest, linux_dtb_bytes.len());
             let address = linux_dtb_storage.as_mut_ptr() as usize;
-            if digest != crate::scmi_linux_admission::LINUX_DTB_SHA256
+            #[cfg(feature = "rp1-hal-dev")]
+            let pinned = crate::hash::digest_matches_hex(&digest, env!("RP1_HAL_DEV_DTB_SHA256"));
+            #[cfg(not(feature = "rp1-hal-dev"))]
+            let pinned = digest == crate::scmi_linux_admission::LINUX_DTB_SHA256;
+            if !pinned
                 || !crate::scmi_linux_admission::dtb_envelope_valid(&linux_dtb_bytes, address) {
                 crate::logln!("[SCMILINUX] failure=sealed-linux-dtb");
                 return Err(BootError::DtbPatch);

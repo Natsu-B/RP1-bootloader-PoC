@@ -23,7 +23,15 @@ pub fn parse_rp1_note(elf_bytes: &[u8]) -> Rp1NoteState {
     let Some(note_section) = find_note_section(elf_bytes) else {
         return Rp1NoteState::Missing;
     };
-    parse_note_section(note_section)
+    let state = parse_note_section(note_section);
+    // rp1-hal v0.1 emits note v2, which this loader does not parse. In the dev
+    // flow the ELF is hash-pinned, so fall back to the /config_rp1.txt override.
+    #[cfg(feature = "rp1-hal-dev")]
+    if matches!(state, Rp1NoteState::Invalid) {
+        crate::logln!("[RP1HALDEV] .note.rp1 not v1; treating as missing");
+        return Rp1NoteState::Missing;
+    }
+    state
 }
 
 // This PoC currently finds .note.rp1 through the ELF section header table.

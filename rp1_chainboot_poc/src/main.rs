@@ -840,7 +840,14 @@ pub(crate) fn start_rp1_image_with_debug_sram(
                                 #[cfg(not(any(feature = "rp1-scmi-cold-observer", feature = "rp1-scmi-linux-preloaded")))]
                                 log_rp1_clock_host_alias_snapshot(&rp1, "post-rp1-reload-reinit");
                                 log_rp1_reset_host_alias_snapshot(&rp1, "post-rp1-reload-reinit");
-                                #[cfg(feature = "rp1-rtos-record")]
+                                #[cfg(feature = "rp1-hal-dev")]
+                                {
+                                    // rp1-hal firmware has no RT01/AG01 record; the ELF is hash-pinned instead.
+                                    let _ = &transport;
+                                    logln!("[RP1HALDEV] post-reload PCIe ok; runtime admission skipped");
+                                    return Ok(());
+                                }
+                                #[cfg(all(feature = "rp1-rtos-record", not(feature = "rp1-hal-dev")))]
                                 {
                                     let admitted = transport.log_rtos_samples(&rp1);
                                     #[cfg(feature = "rp1-scmi-linux-preloaded")]
@@ -1743,7 +1750,12 @@ pub(crate) fn log_rp1_elf_file_selection(
         logln!("[AMP_PROC1] failure=sealed-ELF-hash actual={}",hash::Sha256Hex(&file_digest));
         return Err(BootError::Rp1ImageInvalid);
     }
-    #[cfg(all(any(feature = "rp1-scmi-cold-observer", feature = "rp1-scmi-linux-preloaded"), not(feature = "rp1-amp-service")))]
+    #[cfg(feature = "rp1-hal-dev")]
+    if !hash::digest_matches_hex(&file_digest, env!("RP1_HAL_DEV_ELF_SHA256")) {
+        logln!("[RP1HALDEV] failure=pinned-ELF-hash actual={}", hash::Sha256Hex(&file_digest));
+        return Err(BootError::Rp1ImageInvalid);
+    }
+    #[cfg(all(any(feature = "rp1-scmi-cold-observer", feature = "rp1-scmi-linux-preloaded"), not(feature = "rp1-amp-service"), not(feature = "rp1-hal-dev")))]
     if file_digest != [0x45, 0x17, 0x8f, 0xb2, 0x43, 0x79, 0x09, 0x78,
         0xde, 0x5f, 0xcc, 0x03, 0xd4, 0x5f, 0x13, 0x53,
         0x1a, 0xea, 0x0e, 0x9b, 0x82, 0xd8, 0xcd, 0xee,
