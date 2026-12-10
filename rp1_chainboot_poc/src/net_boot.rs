@@ -226,7 +226,7 @@ fn boot_from_tftp_no_gem_handoff(dtb: &dtb::DtbParser) -> Result<(), BootError> 
     let rp1 = match bcm2712::init_rp1_with_options(
         dtb,
         bcm2712::Rp1InitOptions {
-            mode: bcm2712::Rp1InitMode::Auto,
+            mode: bcm2712::Rp1InitMode::EndpointReconfigure,
             strict: false,
         },
     ) {

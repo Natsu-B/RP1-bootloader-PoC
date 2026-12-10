@@ -12,3 +12,16 @@ debug = true
 
 [profile.dev]
 panic = "abort"
+
+[patch."https://github.com/Natsu-B/aarch64_type1_hypervisor.git"]
+allocator = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/allocator" }
+arch_hal = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/arch_hal" }
+"block-device-api" = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/file/block-device-api" }
+dtb = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/dtb" }
+elf = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/elf" }
+file = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/file" }
+filesystem = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/file/filesystem" }
+"io-api" = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/io_api" }
+mutex = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/mutex" }
+net = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/net" }
+timer = { path = "../aarch64_type1_hypervisor-rp1-endpoint-reconfigure-20260903/arch_hal/aarch64_hal/timer" }
