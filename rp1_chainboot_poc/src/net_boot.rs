@@ -19,6 +19,9 @@ use crate::placement;
 use crate::rp1_dtb_policy::Rp1DtbPolicy;
 
 const TFTP_LOCAL_MAC: MacAddr = MacAddr([0x2c, 0xcf, 0x67, 0xc2, 0x9a, 0x58]);
+#[cfg(feature = "rp1-linux-observe-failure")]
+const TFTP_KERNEL_FILENAME: &str = "linux_2712.img";
+#[cfg(not(feature = "rp1-linux-observe-failure"))]
 const TFTP_KERNEL_FILENAME: &str = "BCM2712.img";
 const TFTP_RP1_ELF_FILENAME: &str = "RP1.elf";
 const TFTP_RP1_CONFIG_FILENAME: &str = "config_rp1.txt";
@@ -82,6 +85,19 @@ pub fn boot_from_tftp_with_dhcp(dtb: &dtb::DtbParser) -> Result<(), BootError> {
     let clock = TimerClock::new();
     let skip_rp1_reload = cfg!(feature = "skip-rp1-reload");
     let mut ports = TftpSessionPorts::new();
+
+    if cfg!(feature = "rp1-linux-observe-failure") && !skip_rp1_reload {
+        let gem = init_tftp_gem(dtb)?;
+        let lease = dhcp_boot::dhcp_acquire(&mut *gem, &clock).map_err(|err| {
+            crate::logln!("[DHCP] failed: {:?}", err);
+            map_dhcp_error(err)
+        })?;
+        let (kernel_base, image) =
+            download_kernel_image_from_tftp(&mut *gem, &clock, &lease, &mut ports)?;
+        let rp1_policy =
+            download_rp1_policy_and_reload_if_needed(dtb, &mut *gem, &clock, &lease, &mut ports)?;
+        return handoff_preloaded_kernel(dtb, kernel_base, image, rp1_policy);
+    }
 
     if skip_rp1_reload {
         let gem = init_tftp_gem(dtb)?;
@@ -165,6 +181,51 @@ fn boot_kernel_from_tftp_with_lease(
     );
     let skip_rp1_reload = cfg!(feature = "skip-rp1-reload");
 
+    let (kernel_base, image) = download_kernel_image_from_tftp(gem, clock, lease, ports)?;
+
+    #[cfg(feature = "tftp-initramfs")]
+    let initramfs_len = download_initramfs(gem, clock, lease, ports)?;
+    #[cfg(not(feature = "tftp-initramfs"))]
+    let initramfs_len = {
+        crate::logln!("[TFTP] initramfs disabled; patching an empty initrd range");
+        0
+    };
+    let initrd_start = if initramfs_len == 0 {
+        0
+    } else {
+        placement::INITRAMFS_LOAD_BASE
+    };
+    let initrd_end = initrd_start
+        .checked_add(initramfs_len)
+        .ok_or(BootError::AddressOverflow)?;
+
+    if skip_rp1_reload {
+        rp1_policy = Some(load_rp1_policy_from_tftp(gem, clock, lease, ports)?);
+        crate::logln!("[RP1BOOT] skipped by feature skip-rp1-reload");
+    }
+
+    handoff_kernel_common(dtb, &image, initrd_start, initrd_end, rp1_policy.as_ref())?;
+
+    // SAFETY: this is the terminal Linux handoff path. The GEM reference is
+    // not used after release; Linux will probe and own the device next.
+    unsafe { gem.release_after_linux_handoff() };
+    crate::logln!("[TFTP] Rp1Gem Linux handoff cleanup complete");
+    linux::clean_dcache_poc(kernel_base, image.image_size);
+    linux::clean_dcache_poc(initrd_start, initramfs_len);
+    linux::invalidate_icache_all();
+
+    // SAFETY: all downloaded artifacts were bounded, kernel header validated,
+    // DTB was patched into its reserved range, GEM was released for Linux, and
+    // cache maintenance completed before the terminal EL2 handoff.
+    unsafe { linux::jump_to_linux_el2(image.entry, placement::DTB_COPY_BASE) }
+}
+
+fn download_kernel_image_from_tftp(
+    gem: &mut Rp1Gem,
+    clock: &TimerClock,
+    lease: &NetworkBootLease,
+    ports: &mut TftpSessionPorts,
+) -> Result<(usize, linux::LinuxImage), BootError> {
     let kernel_cfg = tftp_config(lease, TFTP_KERNEL_FILENAME, ports.alloc());
     crate::logln!(
         "[TFTP] rrq file={} local_port={}",
@@ -189,28 +250,31 @@ fn boot_kernel_from_tftp_with_lease(
     )?;
     drop(kernel_staging);
     let image = linux::validate_arm64_image(kernel.base, kernel.len, placement::KERNEL_MAX_SIZE)?;
+    Ok((kernel.base, image))
+}
 
-    #[cfg(feature = "tftp-initramfs")]
-    let initramfs_len = download_initramfs(gem, clock, lease, ports)?;
-    #[cfg(not(feature = "tftp-initramfs"))]
-    let initramfs_len = {
-        crate::logln!("[TFTP] initramfs disabled; patching an empty initrd range");
-        0
-    };
-    let initrd_start = if initramfs_len == 0 {
-        0
-    } else {
-        placement::INITRAMFS_LOAD_BASE
-    };
-    let initrd_end = initrd_start
-        .checked_add(initramfs_len)
-        .ok_or(BootError::AddressOverflow)?;
+fn handoff_preloaded_kernel(
+    dtb: &dtb::DtbParser,
+    kernel_base: usize,
+    image: linux::LinuxImage,
+    rp1_policy: Option<Rp1DtbPolicy>,
+) -> Result<(), BootError> {
+    crate::logln!("[TFTP] using preloaded Linux kernel for observe handoff");
+    handoff_kernel_common(dtb, &image, 0, 0, rp1_policy.as_ref())?;
+    linux::clean_dcache_poc(kernel_base, image.image_size);
+    linux::invalidate_icache_all();
 
-    if skip_rp1_reload {
-        rp1_policy = Some(load_rp1_policy_from_tftp(gem, clock, lease, ports)?);
-        crate::logln!("[RP1BOOT] skipped by feature skip-rp1-reload");
-    }
+    // SAFETY: terminal EL2 handoff to a prevalidated kernel image.
+    unsafe { linux::jump_to_linux_el2(image.entry, placement::DTB_COPY_BASE) }
+}
 
+fn handoff_kernel_common(
+    dtb: &dtb::DtbParser,
+    image: &linux::LinuxImage,
+    initrd_start: usize,
+    initrd_end: usize,
+    rp1_policy: Option<&Rp1DtbPolicy>,
+) -> Result<(), BootError> {
     let patched_dtb = dtb_patch::patch_dtb_for_linux(
         dtb,
         placement::DTB_COPY_BASE,
@@ -218,7 +282,7 @@ fn boot_kernel_from_tftp_with_lease(
         initrd_start,
         initrd_end,
         None,
-        rp1_policy.as_ref(),
+        rp1_policy,
     )?;
     let regs = linux::read_el2_debug_regs();
     crate::logln!(
@@ -240,20 +304,11 @@ fn boot_kernel_from_tftp_with_lease(
         regs.cntvoff_el2,
         regs.cptr_el2
     );
-
-    // SAFETY: this is the terminal Linux handoff path. The GEM reference is
-    // not used after release; Linux will probe and own the device next.
-    unsafe { gem.release_after_linux_handoff() };
-    crate::logln!("[TFTP] Rp1Gem Linux handoff cleanup complete");
-    linux::clean_dcache_poc(kernel.base, image.image_size);
-    linux::clean_dcache_poc(initrd_start, initramfs_len);
     linux::clean_dcache_poc(patched_dtb.addr, patched_dtb.len);
-    linux::invalidate_icache_all();
-
-    // SAFETY: all downloaded artifacts were bounded, kernel header validated,
-    // DTB was patched into its reserved range, GEM was released for Linux, and
-    // cache maintenance completed before the terminal EL2 handoff.
-    unsafe { linux::jump_to_linux_el2(image.entry, patched_dtb.addr) }
+    if patched_dtb.addr != placement::DTB_COPY_BASE {
+        return Err(BootError::AddressOverflow);
+    }
+    Ok(())
 }
 
 fn map_dhcp_error(err: DhcpError) -> BootError {
@@ -345,14 +400,15 @@ fn boot_rp1_from_tftp(
     lease: &NetworkBootLease,
     ports: &mut TftpSessionPorts,
 ) -> Result<Rp1DtbPolicy, BootError> {
-    let (rp1_elf, policy) = load_rp1_elf_and_policy_from_tftp(gem, clock, lease, ports)?;
+    let (rp1_elf, policy, config) = load_rp1_elf_and_policy_from_tftp(gem, clock, lease, ports)?;
 
     let scratch = placement::rp1_scratch_slice();
-    let image = crate::rp1_image::build_from_rp1_elf(
+    let mut image = crate::rp1_image::build_from_rp1_elf(
         &rp1_elf,
         scratch,
         crate::rp1_image::RP1_FALLBACK_STACK,
     )?;
+    crate::apply_rp1_elf_start_contract(&mut image, &config)?;
     crate::logln!(
         "[RP1ELF] load_base=0x{:x} image_len={} entry=0x{:x} stack=0x{:x}",
         image.load_addr,
@@ -360,11 +416,52 @@ fn boot_rp1_from_tftp(
         image.entry,
         image.stack
     );
+    crate::log_rp1_elf_materialized(&image);
+
+    #[cfg(feature = "rp1-gdb-debug-stub")]
+    let debug_sram = rp1_gdb_shared_sram(dtb)?;
 
     gem.quiesce();
     crate::logln!("[TFTP] Rp1Gem quiesce before RP1 reload complete");
+    #[cfg(feature = "rp1-gdb-debug-stub")]
+    crate::start_rp1_image_with_debug_sram(dtb, &image, Some(debug_sram))?;
+    #[cfg(not(feature = "rp1-gdb-debug-stub"))]
     crate::start_rp1_image(dtb, &image)?;
     Ok(policy)
+}
+
+#[cfg(feature = "rp1-gdb-debug-stub")]
+fn rp1_gdb_shared_sram(dtb: &dtb::DtbParser) -> Result<(usize, usize), BootError> {
+    let rp1 = bcm2712::init_rp1_with_options(
+        dtb,
+        bcm2712::Rp1InitOptions {
+            mode: bcm2712::Rp1InitMode::Auto,
+            strict: false,
+        },
+    )
+    .map_err(|err| {
+        crate::logln!("[RP1GDB] pre-reload RP1 PCIe init failed: {:?}", err);
+        BootError::Rp1Pcie
+    })?;
+    crate::logln!("[RP1PCIE:pre-rp1-reload] diagnostics begin");
+    bcm2712::dump_rp1_pcie_diagnostics(&rp1);
+    let Some((sram_base, sram_size)) = rp1.shared_sram_addr else {
+        crate::logln!("[RP1GDB] pre-reload shared SRAM BAR missing");
+        return Err(BootError::Rp1Pcie);
+    };
+    let sram_base = usize::try_from(sram_base).map_err(|_| BootError::Rp1Pcie)?;
+    let sram_size = usize::try_from(sram_size).map_err(|_| BootError::Rp1Pcie)?;
+    crate::logln!(
+        "[RP1GDB] pre-reload shared SRAM BAR cpu=0x{:x} size=0x{:x}",
+        sram_base,
+        sram_size
+    );
+    crate::logln!(
+        "[RP1PCIE:pre-rp1-reload] bar2_cpu=0x{:x} size=0x{:x}",
+        sram_base,
+        sram_size
+    );
+    Ok((sram_base, sram_size))
 }
 
 fn load_rp1_policy_from_tftp(
@@ -373,7 +470,7 @@ fn load_rp1_policy_from_tftp(
     lease: &NetworkBootLease,
     ports: &mut TftpSessionPorts,
 ) -> Result<Rp1DtbPolicy, BootError> {
-    let (_rp1_elf, policy) = load_rp1_elf_and_policy_from_tftp(gem, clock, lease, ports)?;
+    let (_rp1_elf, policy, _config) = load_rp1_elf_and_policy_from_tftp(gem, clock, lease, ports)?;
     Ok(policy)
 }
 
@@ -382,7 +479,7 @@ fn load_rp1_elf_and_policy_from_tftp(
     clock: &TimerClock,
     lease: &NetworkBootLease,
     ports: &mut TftpSessionPorts,
-) -> Result<(Vec<u8>, Rp1DtbPolicy), BootError> {
+) -> Result<(Vec<u8>, Rp1DtbPolicy, crate::rp1_config::Rp1Config), BootError> {
     crate::logln!("[TFTP] RP1 ELF download start {}", TFTP_RP1_ELF_FILENAME);
     let rp1_elf = download_tftp_required(
         gem,
@@ -393,7 +490,7 @@ fn load_rp1_elf_and_policy_from_tftp(
         ports,
     )?;
     crate::logln!("[TFTP] RP1 ELF download complete len={}", rp1_elf.len());
-
+    crate::log_rp1_elf_file_selection("/RP1.elf", &rp1_elf)?;
     let config = download_tftp_optional(
         gem,
         clock,
@@ -402,10 +499,12 @@ fn load_rp1_elf_and_policy_from_tftp(
         TFTP_RP1_CONFIG_STAGING_MAX,
         ports,
     )?;
+    let parsed_config = crate::rp1_config::parse_optional_config(config.as_deref())
+        .map_err(|_| BootError::Rp1ConfigInvalid)?;
     let policy = crate::enforce_rp1_elf_note_policy_with_config(&rp1_elf, config.as_deref())?;
     flush_tftp_transfer(gem, clock, lease, ports)?;
     drain_rx(gem, clock, 200_000);
-    Ok((rp1_elf, policy))
+    Ok((rp1_elf, policy, parsed_config))
 }
 
 #[cfg(feature = "tftp-initramfs")]
